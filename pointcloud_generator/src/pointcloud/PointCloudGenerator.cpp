@@ -8,580 +8,1281 @@
 #include <sstream>
 #include <vk_sdk/DisparityToPointCloud.hpp>
 #include <map> 
-#include <deque> 
-#include <mutex> 
-#include <optional> 
-#include <numeric> 
 
 #include <Eigen/Dense>
 #include <mcap/reader.hpp>
 #include <opencv2/opencv.hpp>
 #include <tbb/concurrent_queue.h>
+#include <tbb/concurrent_unordered_map.h>
 #include <open3d/Open3D.h>
 #include <CLI/CLI.hpp>
 #include <ecal/ecal.h>
 
 #include <iostream>
-#include <iomanip> 
 #include <memory>
 #include <csignal>
 #include <filesystem>
 #include <thread>
 #include <chrono> 
 #include <algorithm>
-#include <cstring> 
+#include <limits>
 
 #include "cereal/archives/json.hpp"
 #include "cereal/types/map.hpp"
+#include "cereal/types/memory.hpp"
+#include "cereal/types/string.hpp"
+#include "cereal/types/tuple.hpp"
+#include "cereal/types/utility.hpp"
+#include "cereal/types/vector.hpp"
+
+#include <spdlog_assert.h>
 
 // ===================== Part 1: 结构体定义 =====================
-struct ProgramArgs {
+
+struct ProgramArgs
+{
     std::string inputFile = "";
-    std::string outputDir;
-    bool store_clouds = false;
-    bool publish_clouds = false;
-    std::string config_file = "";
-    std::string output_topic = "";
-    std::string poseFile = ""; 
-    double manualOffset = 0.0;
-    double playbackRate = 1.0;
-    std::string deviceVersion;
-    
-    std::string input_cloud_topic = "";
-    bool store_disparity = false;
-    bool store_images = false;
-    bool store_cumulative = false;
-    int z_color_period = 0;
-    std::string disparity_suffix = "disparity";
     std::optional<uint64_t> startTime;
     std::optional<uint64_t> endTime;
+    std::string deviceVersion;
+    std::string outputDir;
+    bool store_disparity = false;
+    bool store_images = false;
+    bool store_clouds = false;
+    bool store_cumulative = false;
+    bool publish_clouds = false;
+    std::string disparity_suffix = "disparity";
+    std::string config_file = "";
+    std::string input_cloud_topic = "";
+    std::string output_topic = "";
+    std::string poseFile = ""; 
+    double manualOffset = 0.0; // [新增] 手动时间偏移参数
+    int z_color_period = 0;
+    double playbackRate = 1.0;
 };
 
-struct PointCloudGeneratorParams {
-    int disparityOffset = 0;
-    float maxDepth = 4.5; 
-    bool preVoxelDownsample = true;
-    float preVoxelSize = 0.03; 
-    bool voxelDownsample = true;
-    float voxelSize = 0.03;
-    int sorNeighbors = 20;
-    float sorStddev = 0.8; 
-    int accumulateInterval = 2; // 默认建议值
-    bool radiusOutlierRemoval = true; 
-    int rorPoints = 6;                
-    double rorRadius = 0.10;          
-    bool remove_statistical_outlier = true;
-    bool omit_left = false;
-    bool omit_right = false;
-    bool uniformDownsample = false;
-    int uniformDownsamplePoints = 0;
-    int skipInterval = 1;
-    bool remove_ground = false;
-    bool compressed = false;
-    int chunkSize = 0;
+class Timer
+{
+    std::chrono::steady_clock::time_point time;
+    bool running = false;
+    double duration = 0.0;
+    int count = 0;
 
-    template <class Archive>
-    void serialize(Archive &ar) {
-        ar(cereal::make_nvp("pre_voxel_downsample", preVoxelDownsample),
-           cereal::make_nvp("pre_voxel_size", preVoxelSize),
-           cereal::make_nvp("voxel_downsample", voxelDownsample),
-           cereal::make_nvp("voxel_size", voxelSize),
-           cereal::make_nvp("sor_neighbors", sorNeighbors),
-           cereal::make_nvp("sor_stddev", sorStddev),
-           cereal::make_nvp("accumulate_interval", accumulateInterval),
-           cereal::make_nvp("radius_outlier_removal", radiusOutlierRemoval),
-           cereal::make_nvp("ror_points", rorPoints),
-           cereal::make_nvp("ror_radius", rorRadius),
-           cereal::make_nvp("disparity_offset", disparityOffset),
-           cereal::make_nvp("max_depth", maxDepth),
-           cereal::make_nvp("remove_statistical_outlier", remove_statistical_outlier),
-           cereal::make_nvp("omit_left", omit_left),
-           cereal::make_nvp("omit_right", omit_right));
+public:
+    void start() {
+        time = std::chrono::steady_clock::now();
+        running = true;
+    }
+
+    void stop() {
+        if (running) {
+            duration += std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - time).count();
+            count++;
+            running = false;
+        }
+    }
+
+    double getAverageDuration() {
+        if (count == 0) return 0.0;
+        return duration / count;
+    }
+    Timer &operator+=(const Timer &timer) {
+        this->duration += timer.duration;
+        this->count += timer.count;
+        return *this;
     }
 };
 
-using ImageQueue = tbb::concurrent_bounded_queue<vkc::Shared<vkc::Image>>;
-using DisparityQueue = tbb::concurrent_bounded_queue<vkc::Shared<vkc::Disparity>>;
+struct PointCloudGeneratorParams
+{
+    int disparityOffset;
+    float maxDepth;
+    bool preVoxelDownsample;
+    float preVoxelSize = 0.03;
+    bool voxelDownsample;
+    float voxelSize = 0.03;
+    int sorNeighbors = 10;
+    float sorStddev = 1.0;
+    bool uniformDownsample = false;
+    int uniformDownsamplePoints = 10000;
+    int skipInterval = 1;
+    int accumulateInterval = 1;
+    bool radiusOutlierRemoval = false;
+    int rorPoints = 10;
+    double rorRadius = 0.05;
+    bool remove_statistical_outlier = false;
+    bool omit_left = false;
+    bool omit_right = false;
+    bool remove_ground = false;
+    bool compressed = true;
+    int chunkSize = 3000000;
+};
 
-// ===================== Part 2: 辅助函数与类 =====================
+template <class T>
+void hash_combine(std::size_t &s, const T &v)
+{
+    std::hash<T> h;
+    s ^= h(v) + 0x9e3779b9 + (s << 6) + (s >> 2);
+}
+
+template <>
+struct std::hash<PointCloudGeneratorParams>
+{
+    std::size_t operator()(const PointCloudGeneratorParams &params) const
+    {
+        std::size_t seed = 0;
+        hash_combine(seed, params.disparityOffset);
+        hash_combine(seed, params.maxDepth);
+        hash_combine(seed, params.preVoxelDownsample);
+        hash_combine(seed, params.preVoxelSize);
+        hash_combine(seed, params.voxelDownsample);
+        hash_combine(seed, params.voxelSize);
+        hash_combine(seed, params.sorNeighbors);
+        hash_combine(seed, params.sorStddev);
+        hash_combine(seed, params.skipInterval);
+        hash_combine(seed, params.accumulateInterval);
+        hash_combine(seed, params.radiusOutlierRemoval);
+        hash_combine(seed, params.rorPoints);
+        hash_combine(seed, params.rorRadius);
+        hash_combine(seed, params.remove_statistical_outlier);
+        hash_combine(seed, params.remove_ground);
+        hash_combine(seed, params.omit_left);
+        hash_combine(seed, params.omit_right);
+        hash_combine(seed, params.compressed);
+        return seed;
+    }
+};
+
+namespace cereal
+{
+    template <class Archive>
+    void serialize(Archive &ar, PointCloudGeneratorParams &m) {
+        ar(cereal::make_nvp("pre_voxel_downsample", m.preVoxelDownsample),
+           cereal::make_nvp("pre_voxel_size", m.preVoxelSize),
+           cereal::make_nvp("voxel_downsample", m.voxelDownsample),
+           cereal::make_nvp("voxel_size", m.voxelSize),
+           cereal::make_nvp("uniform_downsample", m.uniformDownsample),
+           cereal::make_nvp("uniform_downsample_points", m.uniformDownsamplePoints),
+           cereal::make_nvp("sor_neighbors", m.sorNeighbors),
+           cereal::make_nvp("sor_stddev", m.sorStddev),
+           cereal::make_nvp("skip_interval", m.skipInterval),
+           cereal::make_nvp("accumulate_interval", m.accumulateInterval),
+           cereal::make_nvp("radius_outlier_removal", m.radiusOutlierRemoval),
+           cereal::make_nvp("ror_points", m.rorPoints),
+           cereal::make_nvp("ror_radius", m.rorRadius),
+           cereal::make_nvp("disparity_offset", m.disparityOffset),
+           cereal::make_nvp("max_depth", m.maxDepth),
+           cereal::make_nvp("remove_statistical_outlier", m.remove_statistical_outlier),
+           cereal::make_nvp("omit_left", m.omit_left),
+           cereal::make_nvp("omit_right", m.omit_right),
+           cereal::make_nvp("compressed", m.compressed),
+           cereal::make_nvp("chunk_size", m.chunkSize));
+    }
+
+    template <class Archive>
+    void serialize(Archive &ar, ProgramArgs &m) {
+        ar(cereal::make_nvp("input_file", m.inputFile),
+           cereal::make_nvp("start_time", m.startTime),
+           cereal::make_nvp("end_time", m.endTime),
+           cereal::make_nvp("device_version", m.deviceVersion),
+           cereal::make_nvp("output_dir", m.outputDir),
+           cereal::make_nvp("store_disparity", m.store_disparity),
+           cereal::make_nvp("store_images", m.store_images),
+           cereal::make_nvp("store_clouds", m.store_clouds),
+           cereal::make_nvp("store_cumulative", m.store_cumulative),
+           cereal::make_nvp("publish_clouds", m.publish_clouds),
+           cereal::make_nvp("config_file", m.config_file),
+           cereal::make_nvp("input_cloud_topic,", m.input_cloud_topic),
+           cereal::make_nvp("output_topic,", m.output_topic),
+           cereal::make_nvp("pose_file", m.poseFile), 
+           cereal::make_nvp("z_color_period", m.z_color_period));
+    }
+};
+
+struct StereoOdomData {
+    vkc::Shared<vkc::Image> image;
+    vkc::Shared<vkc::Disparity> disparity;
+    vkc::Shared<vkc::Odometry3d> odom;
+};
+
+struct CloudOdomData {
+    vkc::Header::Reader header;
+    std::optional<vkc::Shared<vkc::Odometry3d>> odom;
+    std::optional<vkc::Shared<vkc::Disparity>> disparity;
+    std::optional<vkc::Shared<vkc::Image>> image;
+    std::shared_ptr<open3d::geometry::PointCloud> cloud;
+};
+
+struct BatchStereoOdomData {
+    std::map<std::string, CloudOdomData> data;
+};
+
+using SyncMap = tbb::concurrent_unordered_map<uint64_t, StereoOdomData>;
+using ProcessUnit = tbb::concurrent_bounded_queue<StereoOdomData>;
+using ProcessCloudUnit = tbb::concurrent_bounded_queue<vkc::Shared<vkc::PointCloud>>;
+using BatchSyncMap = tbb::concurrent_unordered_map<uint64_t, BatchStereoOdomData>;
+using BatchProcessUnit = tbb::concurrent_bounded_queue<BatchStereoOdomData>;
+
+struct Batch {
+    std::shared_ptr<BatchSyncMap> syncMap;
+    std::shared_ptr<BatchProcessUnit> processUnit;
+    int batch_size;
+};
+
+// ===================== Part 2: 辅助函数 =====================
+
+void onProblemCallback(const mcap::Status &status) {
+    std::cout << "Problem encountered!" << std::endl;
+}
+
 void loggingProblem(const mcap::Status &status) {
     vkc::log(vkc::LogLevel::WARN, status.message);
 }
 
-static Eigen::Isometry3d eCALSe3toEigen(vkc::Se3::Reader reader) {
-    Eigen::Vector3d p(reader.getPosition().getX(), reader.getPosition().getY(), reader.getPosition().getZ());
-    Eigen::Quaterniond q(reader.getOrientation().getW(), reader.getOrientation().getX(), reader.getOrientation().getY(), reader.getOrientation().getZ());
-    return Eigen::Isometry3d(Eigen::Translation3d(p) * q.normalized());
+void erase_before(std::shared_ptr<SyncMap> &syncMap, uint64_t timestamp) {
+    for (auto it = syncMap->begin(); it != syncMap->end();) {
+        if (it->first < timestamp) it = syncMap->unsafe_erase(it);
+        else break;
+    }
 }
 
-class PointCloudAccumulator {
-public:
-    PointCloudAccumulator(const std::string &output_dir, bool publish, const std::string &topic, std::unique_ptr<vkc::Receiver<vkc::PointCloud>> rx) 
-        : publish_clouds(publish), publish_topic(topic), receiver(std::move(rx)) {}
+void erase_before(std::shared_ptr<BatchSyncMap> &syncMap, uint64_t timestamp) {
+    for (auto it = syncMap->begin(); it != syncMap->end();) {
+        if (it->first < timestamp) it = syncMap->unsafe_erase(it);
+        else break;
+    }
+}
 
-    void process(std::shared_ptr<open3d::geometry::PointCloud> cloud, vkc::Header::Reader header) {
-        if (publish_clouds && receiver && !cloud->IsEmpty()) {
-            bool has_valid_colors = cloud->HasColors() && (cloud->colors_.size() == cloud->points_.size());
-            auto mmb = std::make_unique<capnp::MallocMessageBuilder>();
-            vkc::PointCloud::Builder msg = mmb->getRoot<vkc::PointCloud>();
-            int n = cloud->points_.size();
-            msg.setPointStride(16);
-            msg.initPoints(n * 16);
-            unsigned char *ptr = msg.getPoints().asBytes().begin();
-            for (int i=0; i<n; ++i) {
-                float *p = reinterpret_cast<float*>(ptr);
-                p[0] = cloud->points_[i].x(); p[1] = cloud->points_[i].y(); p[2] = cloud->points_[i].z();
-                ptr[12] = (uint8_t)(cloud->colors_[i].x()*255); 
-                ptr[13] = (uint8_t)(cloud->colors_[i].y()*255); 
-                ptr[14] = (uint8_t)(cloud->colors_[i].z()*255); 
-                ptr[15] = 0;
-                ptr += 16;
-            }
-            msg.setHeader(header);
-            receiver->handle(publish_topic, vkc::Message(vkc::Shared<vkc::PointCloud>(std::move(mmb))));
+static Eigen::Isometry3d eCALSe3toEigen(vkc::Se3::Reader reader)
+{
+    Eigen::Vector3d position = {
+        reader.getPosition().getX(),
+        reader.getPosition().getY(),
+        reader.getPosition().getZ()};
+
+    Eigen::Quaterniond orientation = {
+        reader.getOrientation().getW(),
+        reader.getOrientation().getX(),
+        reader.getOrientation().getY(),
+        reader.getOrientation().getZ()};
+
+    orientation.normalize();
+    Eigen::Isometry3d T;
+    T.linear() = orientation.toRotationMatrix();
+    T.translation() = position;
+    return T;
+}
+
+// ===================== Part 3: PointCloudAccumulator =====================
+
+class PointCloudAccumulator
+{
+public:
+    PointCloudAccumulator(
+        const PointCloudGeneratorParams &genParams,
+        const bool &publish_clouds,
+        const bool &store_cumulative,
+        const std::string &output_dir,
+        const std::string &config_hash,
+        std::unique_ptr<vkc::Receiver<vkc::PointCloud>> receiver,
+        const std::string &output_topic,
+        const int accumulator_id)
+        : genParams(genParams), 
+          publish_clouds(publish_clouds),
+          store_cumulative(store_cumulative),
+          pointCloudDirPath(output_dir),
+          config_hash(config_hash),
+          receiver(std::move(receiver)),
+          publish_topic(output_topic),
+          accumulator_id(accumulator_id)
+    {
+        this->batch = std::make_shared<Batch>();
+        this->batch->syncMap = std::make_shared<BatchSyncMap>();
+        this->batch->processUnit = std::make_shared<BatchProcessUnit>();
+        this->batch->processUnit->set_capacity(1);
+        this->timer = std::make_shared<Timer>();
+
+        this->combinedCloud = std::make_shared<open3d::geometry::PointCloud>();
+        this->frameCount = 0;
+        this->combinedCloud->points_.reserve(1000000);
+        this->combinedCloud->colors_.reserve(1000000);
+
+        this->windowCloud = std::make_shared<open3d::geometry::PointCloud>();
+        
+        if (store_cumulative && !std::filesystem::exists(this->pointCloudDirPath)) {
+            if (std::filesystem::create_directory(this->pointCloudDirPath))
+                std::cout << "Directory created successfully.\n";
+        } else if (store_cumulative) {
+            std::cout << "Directory already exists.\n";
         }
     }
-private:
-    bool publish_clouds;
-    std::string publish_topic;
-    std::unique_ptr<vkc::Receiver<vkc::PointCloud>> receiver;
-};
 
-// ===================== Part 3: PointCloudGenerator 核心类 =====================
-class PointCloudGenerator {
-public:
-    PointCloudGenerator(
-        vkc::PointCloudParams pcParams,
-        std::string outputDir,
-        bool store_clouds,
-        PointCloudGeneratorParams genParams,
-        std::shared_ptr<PointCloudAccumulator> accumulator,
-        double manualOffset) 
-        : pcParams(pcParams), pointCloudDirPath(outputDir),
-          store_clouds(store_clouds), genParams(genParams), accumulator(accumulator), manualOffset(manualOffset)
+    std::shared_ptr<Batch> getBatch() { return this->batch; }
+    std::shared_ptr<Timer> getTimer() { return this->timer; }
+
+    void accumulatePointClouds(BatchStereoOdomData batch)
     {
-        leftImgQ = std::make_shared<ImageQueue>(); leftImgQ->set_capacity(200);
-        leftDispQ = std::make_shared<DisparityQueue>(); leftDispQ->set_capacity(200);
-        submap_cloud_ = std::make_shared<open3d::geometry::PointCloud>();
-        if (!std::filesystem::exists(outputDir)) std::filesystem::create_directory(outputDir);
-        std::cout << "[Config] PointCloudGenerator Initialized." << std::endl;
+        if (batch.data.size() != this->batch->batch_size) return;
+
+        std::shared_ptr<open3d::geometry::PointCloud> cloud;
+        if (batch.data.size() == 1) {
+            cloud = batch.data.begin()->second.cloud;
+            if (cloud->IsEmpty()) return;
+        } else if (batch.data.size() == 2) {
+            auto it = batch.data.begin();
+            auto cloud1 = it->second.cloud;
+            it++;
+            auto cloud2 = it->second.cloud;
+            
+            if (cloud1->IsEmpty() || cloud2->IsEmpty()) return;
+            if (genParams.omit_left) cloud = cloud2;
+            else if (genParams.omit_right) cloud = cloud1;
+            else {
+                cloud = cloud1;
+                *cloud += *cloud2;
+            }
+        } else {
+            return;
+        }
+
+        if (genParams.uniformDownsample) {
+            cloud = cloud->UniformDownSample(std::max(1, (int)(cloud->points_.size() / genParams.uniformDownsamplePoints)));
+        }
+        
+        // 注意：这里的滤波是 Accumulator 的逻辑，主要起作用的是 PointCloudGenerator 里的预处理
+        if (genParams.radiusOutlierRemoval) {
+            cloud = std::get<0>(cloud->RemoveRadiusOutliers(genParams.rorPoints, genParams.rorRadius));
+        }
+        if (genParams.remove_statistical_outlier) {
+            cloud = std::get<0>(cloud->RemoveStatisticalOutliers(genParams.sorNeighbors, genParams.sorStddev));
+        }
+
+        *this->windowCloud += *cloud;
+        cloud.reset();
+
+        if (this->frameCount % (this->genParams.accumulateInterval * this->genParams.skipInterval) != 0) {
+            return;
+        }
+
+        if (this->genParams.remove_ground) {
+            this->windowCloud = this->remove_ground(this->windowCloud);
+        }
+
+        *this->combinedCloud += *this->windowCloud;
+
+        if (this->publish_clouds && this->receiver) {
+            auto header = batch.data.begin()->second.header;
+            this->publish_cloud(this->windowCloud, header);
+        }
+        this->windowCloud->Clear();
+
+        if (!this->store_cumulative) {
+            this->combinedCloud->Clear();
+        } else {
+            if (this->genParams.voxelDownsample) {
+                this->combinedCloud->RemoveDuplicatedPoints();
+                this->combinedCloud = this->combinedCloud->VoxelDownSample(this->genParams.voxelSize);
+            }
+            if (this->combinedCloud->points_.size() > this->genParams.chunkSize) {
+                this->writePointCloud();
+            }
+        }
     }
 
-    auto getLeftImgQ() { return leftImgQ; }
-    auto getLeftDispQ() { return leftDispQ; }
+    void processData() { } 
+
+    void writePointCloud() {
+        static int chunk_idx = 0;
+        if (this->combinedCloud->IsEmpty()) return;
+        std::string filename = this->pointCloudDirPath + "/" + this->config_hash + "_accumulated_" + std::to_string(this->accumulator_id) + "_chunk_" + std::to_string(chunk_idx++) + ".pcd";
+        std::cout << "Saving accumulated chunk to " << filename << std::endl;
+        open3d::io::WritePointCloud(filename, *this->combinedCloud);
+        this->combinedCloud->Clear();
+    }
+
+private:
+    vkc::Shared<vkc::PointCloud> convertToCapnpCloud(std::shared_ptr<open3d::geometry::PointCloud> cloud, vkc::Header::Reader header) {
+        int num_points = cloud->points_.size();
+        auto mmb = std::make_unique<capnp::MallocMessageBuilder>();
+        vkc::PointCloud::Builder msg = mmb->getRoot<vkc::PointCloud>();
+
+        int pointBytes = 16;
+        msg.setPointStride(pointBytes);
+        msg.initFields(6);
+        msg.initPoints(num_points * pointBytes);
+        unsigned char *pcData = msg.getPoints().asBytes().begin();
+        for (size_t v = 0; v < num_points; v++) {
+            float pt_x = cloud->points_[v].x(), pt_y = cloud->points_[v].y(), pt_z = cloud->points_[v].z();
+            uint8_t r = 0, g = 0, b = 0;
+            if (v < cloud->colors_.size()) {
+                b = cloud->colors_[v].x() * 255; g = cloud->colors_[v].y() * 255; r = cloud->colors_[v].z() * 255;
+            }
+            *reinterpret_cast<float *>(pcData) = pt_x;
+            *reinterpret_cast<float *>(pcData + 4) = pt_y;
+            *reinterpret_cast<float *>(pcData + 8) = pt_z;
+            *(pcData + 12) = r; *(pcData + 13) = g; *(pcData + 14) = b;
+            pcData += pointBytes;
+        }
+        msg.setHeader(header);
+        msg.getHeader().setClockDomain(vkc::Header::ClockDomain::MONOTONIC);
+        auto orphan = msg.disownPoints();
+        msg.adoptPoints(kj::mv(orphan));
+        return vkc::Shared<vkc::PointCloud>(std::move(mmb));
+    }
+
+    void publish_cloud(std::shared_ptr<open3d::geometry::PointCloud> cloud, vkc::Header::Reader header) {
+        if (!this->receiver) return;
+        auto capnp_cloud = this->convertToCapnpCloud(cloud, header);
+        this->receiver->handle(this->publish_topic, vkc::Message(capnp_cloud));
+    }
+
+    std::shared_ptr<open3d::geometry::PointCloud> remove_ground(std::shared_ptr<open3d::geometry::PointCloud> cloud) {
+        if (cloud->IsEmpty()) return cloud;
+        Eigen::Vector4d plane_model;
+        std::vector<size_t> inliers;
+        std::tie(plane_model, inliers) = cloud->SegmentPlane(0.01, 10, 100);
+        auto is_above_plane = [&plane_model](const Eigen::Vector3d& point) {
+            return plane_model.head<3>().dot(point) + plane_model[3] >= 0;
+        };
+        std::vector<Eigen::Vector3d> filtered_points, filtered_colors;
+        for (size_t i = 0; i < cloud->points_.size(); ++i) {
+            if (is_above_plane(cloud->points_[i])) {
+                filtered_points.push_back(cloud->points_[i]);
+                if (!cloud->colors_.empty()) filtered_colors.push_back(cloud->colors_[i]);
+            }
+        }
+        cloud->points_ = filtered_points;
+        cloud->colors_ = filtered_colors;
+        return cloud;
+    }
+
+    PointCloudGeneratorParams genParams;
+    bool publish_clouds, store_cumulative;
+    std::string pointCloudDirPath, config_hash, publish_topic;
+    std::unique_ptr<vkc::Receiver<vkc::PointCloud>> receiver;
+    int accumulator_id;
+    std::shared_ptr<Batch> batch;
+    std::shared_ptr<Timer> timer;
+    std::shared_ptr<open3d::geometry::PointCloud> combinedCloud, windowCloud;
+    int frameCount;
+    int z_color_period = 0;
+};
+
+// ===================== Part 4: PointCloudGenerator =====================
+
+class PointCloudGenerator
+{
+public:
+    PointCloudGenerator(
+        std::string direction,
+        vkc::PointCloudParams pcParams,
+        std::string outputDir,
+        std::string hash,
+        bool store_clouds,
+        bool store_disparity,
+        bool store_images,
+        PointCloudGeneratorParams genParams,
+        std::shared_ptr<Timer> timer,
+        std::shared_ptr<Batch> batch,
+        std::shared_ptr<PointCloudAccumulator> accumulator,
+        int z_color_period,
+        double manualOffset) 
+        : direction(direction),
+          pcParams(pcParams),
+          pointCloudDirPath(outputDir),
+          config_hash(hash),
+          store_clouds(store_clouds),
+          store_disparity(store_disparity),
+          store_images(store_images),
+          genParams(genParams),
+          timer(timer),
+          batch(batch),
+          accumulator(accumulator),
+          z_color_period(z_color_period),
+          manualOffset(manualOffset)
+    {
+        this->syncMap = std::make_shared<SyncMap>();
+        this->processUnit = std::make_shared<ProcessUnit>();
+        this->processUnit->set_capacity(5);
+        this->processCloudUnit = std::make_shared<ProcessCloudUnit>();
+        this->processCloudUnit->set_capacity(5);
+        
+        this->latestBody_T_firstBody = Eigen::Affine3d::Identity();
+    }
+
+    std::shared_ptr<SyncMap> getSyncMap() { return syncMap; }
+    std::shared_ptr<ProcessUnit> getProcessUnit() { return processUnit; }
+    std::shared_ptr<ProcessCloudUnit> getProcessCloudUnit() { return processCloudUnit; }
+
+    void processData()
+    {
+        StereoOdomData unit;
+        bool saved_disparity_json = false;
+        auto last_data_time = std::chrono::steady_clock::now();
+
+        static double time_offset = 0.0;
+        static bool is_offset_init = false;
+
+        while (true)
+        {
+            this->timer->start();
+            this->frameCount++;
+            if (!this->processUnit->try_pop(unit)) {
+                this->timer->stop();
+                auto now = std::chrono::steady_clock::now();
+                // [修改] 60秒超时
+                if (this->frameCount > 10 && std::chrono::duration_cast<std::chrono::seconds>(now - last_data_time).count() > 300) {
+                    std::cout << "\033[1;33m[INFO] No data received for 60 seconds. Auto-terminating...\033[0m" << std::endl;
+                    std::raise(SIGINT);
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            
+            last_data_time = std::chrono::steady_clock::now();
+
+            auto disparityReader = unit.disparity.reader();
+            auto imageReader = unit.image.reader();
+            auto odomReader = unit.odom.reader();
+
+            this->body_T_camera = eCALSe3toEigen(imageReader.getExtrinsic().getBodyFrame());
+
+            // 1. 获取当前时间戳 (秒)
+            uint64_t current_ts_ns = odomReader.getHeader().getStampMonotonic() + odomReader.getHeader().getClockOffset();
+            double current_timestamp = static_cast<double>(current_ts_ns) * 1e-9;
+
+            // 2. 自动计算偏移 (强制对齐)
+            if (!is_offset_init && !optimized_poses_.empty()) {
+                double first_pose_t = optimized_poses_.begin()->first;
+                if (std::abs(current_timestamp - first_pose_t) > 10.0) {
+                    time_offset = first_pose_t - current_timestamp;
+                    std::cout << "\033[1;33m[AUTO-ALIGN] Detected huge time gap (" << time_offset << "s).\033[0m" << std::endl;
+                }
+                is_offset_init = true;
+            }
+
+            // [新增] 加上手动偏移
+            double query_time = current_timestamp + time_offset + manualOffset;
+            
+            Eigen::Isometry3d optimized_T;
+            bool found = this->getOptimizedPose(query_time, optimized_T);
+
+            // [核心逻辑] 最小移动距离过滤 (Min Motion Filter)
+            if (found) {
+                Eigen::Vector3d current_pos = optimized_T.translation();
+                double dist = (current_pos - last_saved_position_).norm();
+                
+                // 只有移动超过 5cm 才保留，或者这是第一帧
+                if (last_saved_position_.x() > 90000.0 || dist > min_motion_threshold_) {
+                    this->latestBody_T_firstBody = optimized_T;
+                    last_saved_position_ = current_pos;
+                } else {
+                    // 没动，或者是初始化阶段的抖动 -> 跳过这一帧
+                    this->timer->stop();
+                    continue; 
+                }
+            } else {
+                // 没找到 Pose 也跳过
+                 this->timer->stop();
+                 continue;
+            }
+
+            // [强力调试] 
+            static int debug_count = 0;
+            if (debug_count < 20) {
+                std::cout << "[DEBUG Frame " << this->frameCount << "] "
+                          << "MCAP: " << std::fixed << current_timestamp
+                          << " | Query: " << query_time;
+                if (!optimized_poses_.empty()) {
+                    std::cout << " | 1st Pose: " << optimized_poses_.begin()->first;
+                }
+                std::cout << " | Found: " << (found ? "YES" : "NO") << std::endl;
+                debug_count++;
+            }
+
+            if ((this->genParams.omit_left && direction == "left") || (this->genParams.omit_right && direction == "right")) {
+                continue;
+            }
+
+            auto cloudPtr = std::make_shared<open3d::geometry::PointCloud>();
+            this->generatePointCloud(cloudPtr, unit.disparity, unit.image); 
+            cloudPtr = this->preprocessPointCloud(cloudPtr, this->genParams);
+
+            if (this->store_clouds) this->writePointCloud(cloudPtr, frameCount, current_ts_ns);
+            if (this->store_disparity) {
+                if (!saved_disparity_json) {
+                    this->writeDisparityJson(unit.disparity, frameCount);
+                    saved_disparity_json = true;
+                }
+                this->writeDisparity(unit.disparity, frameCount);
+            }
+            if (this->store_images) this->writeImage(unit.image, frameCount);
+
+            CloudOdomData cloud_odom_data = { unit.odom.reader().getHeader(), unit.odom, unit.disparity, unit.image, cloudPtr };
+            auto stamp = odomReader.getHeader().getStampMonotonic() + odomReader.getHeader().getClockOffset();
+            this->pushToBatch(stamp, cloud_odom_data);
+
+            this->timer->stop();
+            if (this->accumulator) this->accumulator->processData();
+
+            if (this->frameCount % 100 == 0) {
+                std::cout << "\r[Progress] Processed " << this->frameCount << " frames (" << this->direction << ")" << std::flush;
+            }
+        }
+    }
+
+    void processCloudData()
+    {
+        vkc::Shared<vkc::PointCloud> cloudUnit;
+        auto last_data_time = std::chrono::steady_clock::now();
+        static double time_offset = 0.0;
+        static bool is_offset_init = false;
+
+        while (true) 
+        {
+            this->timer->start();
+            this->frameCount++;
+            if (!this->processCloudUnit->try_pop(cloudUnit)) {
+                this->timer->stop();
+                auto now = std::chrono::steady_clock::now();
+                // [修改] 60秒超时
+                if (this->frameCount > 10 && std::chrono::duration_cast<std::chrono::seconds>(now - last_data_time).count() > 60) {
+                    std::cout << "\033[1;33m[INFO] No data received for 60 seconds. Auto-terminating...\033[0m" << std::endl;
+                    std::raise(SIGINT);
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10)); 
+                continue; 
+            }
+            
+            last_data_time = std::chrono::steady_clock::now();
+
+            auto cloudHeader = cloudUnit.reader().getHeader();
+            uint64_t cloud_ts_ns = cloudHeader.getStampMonotonic() + cloudHeader.getClockOffset();
+            double current_timestamp = static_cast<double>(cloud_ts_ns) * 1e-9;
+
+            if (!is_offset_init && !optimized_poses_.empty()) {
+                double first_pose_t = optimized_poses_.begin()->first;
+                if (std::abs(current_timestamp - first_pose_t) > 10.0) {
+                    time_offset = first_pose_t - current_timestamp;
+                    std::cout << "\033[1;33m[AUTO-ALIGN Cloud] Offset: " << time_offset << "s\033[0m" << std::endl;
+                }
+                is_offset_init = true;
+            }
+
+            // [新增] 加上手动偏移
+            double query_time = current_timestamp + time_offset + manualOffset;
+
+            Eigen::Isometry3d optimized_T;
+            bool found = this->getOptimizedPose(query_time, optimized_T);
+
+            // [核心逻辑] 最小移动距离过滤
+            if (found) {
+                Eigen::Vector3d current_pos = optimized_T.translation();
+                double dist = (current_pos - last_saved_position_).norm();
+                
+                if (last_saved_position_.x() > 90000.0 || dist > min_motion_threshold_) {
+                    this->latestBody_T_firstBody = optimized_T;
+                    last_saved_position_ = current_pos;
+                } else {
+                    this->timer->stop();
+                    continue; 
+                }
+            } else {
+                 this->timer->stop();
+                 continue;
+            }
+
+            auto cloudPtr = std::make_shared<open3d::geometry::PointCloud>();
+            this->generatePointCloud(cloudPtr, cloudUnit, true); 
+            cloudPtr = this->preprocessPointCloud(cloudPtr, this->genParams);
+
+            if (this->store_clouds) this->writePointCloud(cloudPtr, frameCount, cloud_ts_ns);
+            
+            CloudOdomData cloud_odom_data = { cloudUnit.reader().getHeader(), std::nullopt, std::nullopt, std::nullopt, cloudPtr };
+            BatchStereoOdomData batchUnit;
+            batchUnit.data.emplace(this->direction, cloud_odom_data);
+            if (this->batch->processUnit->size() < this->batch->processUnit->capacity())
+                this->batch->processUnit->push(batchUnit);
+            
+            this->timer->stop();
+            if (this->accumulator) this->accumulator->processData();
+
+            if (this->frameCount % 100 == 0) {
+                std::cout << "\r[Progress] Processed " << this->frameCount << " frames (Cloud)" << std::flush;
+            }
+        }
+    }
 
     void loadOptimizedPoses(const std::string& filepath) {
         std::ifstream file(filepath);
-        if (!file.is_open()) return;
+        if (!file.is_open()) {
+            std::cerr << "\033[1;31m[ERROR] Cannot open poses file: " << filepath << "\033[0m" << std::endl;
+            return;
+        }
+
         optimized_poses_.clear();
         std::string line;
+        int count = 0;
+        
+        std::cout << "[INFO] Loading poses from: " << filepath << std::endl;
+
         while (std::getline(file, line)) {
             if (line.empty() || line[0] == '#') continue;
-            std::replace(line.begin(), line.end(), ',', ' ');
             std::stringstream ss(line);
             std::string ts_str; 
             double tx, ty, tz, qx, qy, qz, qw;
             if (ss >> ts_str >> tx >> ty >> tz >> qx >> qy >> qz >> qw) {
-                optimized_poses_[std::stod(ts_str)] = Eigen::Isometry3d(Eigen::Translation3d(tx, ty, tz) * Eigen::Quaterniond(qw, qx, qy, qz));
+                double t = std::stod(ts_str);
+                if (t > 10000000000.0) t *= 1e-9; // Auto-fix ns to sec
+
+                Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+                T.translation() << tx, ty, tz;
+                T.linear() = Eigen::Quaterniond(qw, qx, qy, qz).toRotationMatrix();
+
+                optimized_poses_[t] = T;
+                count++;
             }
         }
-        std::cout << "[INFO] Loaded " << optimized_poses_.size() << " poses." << std::endl;
-    }
-
-    void processStereoStream() {
-        std::deque<vkc::Shared<vkc::Image>> lImgBuf;
-        std::deque<vkc::Shared<vkc::Disparity>> lDispBuf;
-
-        // ----------------- ADD: 新增锚点变量 -----------------
-        Eigen::Isometry3d T_w_anchor = Eigen::Isometry3d::Identity();
-        bool has_anchor = false;
-        // ----------------------------------------------------
-
-        int frameCount = 0;
-        int submapCount = 0;
-        std::vector<double> submapTimes;
-        bool first_frame = true;
         
-        double auto_offset = 0.0;
-        bool time_aligned = false;
-
-        Eigen::Isometry3d last_valid_pose = Eigen::Isometry3d::Identity();
-        double last_valid_time = 0.0;
-        bool has_valid_init = false;
-
-        // 诊断数据缓存
-        Eigen::Isometry3d prev_raw_pose = Eigen::Isometry3d::Identity();
-        bool first_raw = true;
-
-        std::cout << "[INFO] Processing started (Gate v>1.0, w>60, Tol=40ms)..." << std::endl;
-
-        while (true) {
-            vkc::Shared<vkc::Image> i; while(leftImgQ->try_pop(i)) lImgBuf.push_back(i);
-            vkc::Shared<vkc::Disparity> d; while(leftDispQ->try_pop(d)) lDispBuf.push_back(d);
-
-            if (lImgBuf.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
-            
-            auto currLImg = lImgBuf.front();
-            auto imgHeader = currLImg.reader().getHeader();
-            uint64_t target_ns = imgHeader.getStampMonotonic(); 
-            double target_sec = target_ns * 1e-9;
-            
-            // 自动对齐逻辑
-            if (!time_aligned && !optimized_poses_.empty()) {
-                double first_pose_t = optimized_poses_.begin()->first;
-                auto_offset = first_pose_t - target_sec;
-                std::cout << "[AUTO-ALIGN] Offset: " << auto_offset << "s" << std::endl;
-                time_aligned = true;
-            }
-
-            // 放宽对齐容差到 40ms
-            auto currLDispOpt = findAndConsumeNearest(lDispBuf, target_ns, 40000000); 
-            if (!currLDispOpt) {
-                if (lImgBuf.size() > 50) lImgBuf.pop_front(); 
-                continue; 
-            }
-            auto currLDisp = *currLDispOpt;
-            lImgBuf.pop_front(); 
-
-            double query_time = target_sec + manualOffset + auto_offset;
-            Eigen::Isometry3d T_world_body; 
-            
-            if (!getOptimizedPose(query_time, T_world_body)) continue; 
-
-            // --- 诊断逻辑 ---
-            if (first_raw) {
-                prev_raw_pose = T_world_body;
-                first_raw = false;
-            } else {
-                double dt_raw = (T_world_body.translation() - prev_raw_pose.translation()).norm();
-                double da_raw = Eigen::AngleAxisd(prev_raw_pose.linear().inverse() * T_world_body.linear()).angle();
-                stat_trans_deltas.push_back(dt_raw * 1000.0);
-                stat_rot_deltas.push_back(da_raw * 57.2958);
-                prev_raw_pose = T_world_body;
-            }
-            if (frameCount > 0 && frameCount % 100 == 0) printDiagnostics(frameCount);
-
-            if (T_world_body.translation().norm() > 10000.0) continue;
-
-            if (first_frame) {
-                last_keyframe_pose = T_world_body;
-                last_valid_pose = T_world_body;
-                last_valid_time = query_time;
-                has_valid_init = true;
-                first_frame = false;
-                std::cout << "[SUCCESS] First frame matched at t=" << std::fixed << std::setprecision(6) << query_time << std::endl;
-            } 
-
-            // --- 熔断 Gate 逻辑 ---
-            bool is_bad_pose = false;
-            if (has_valid_init) {
-                double dt = query_time - last_valid_time;
-                if (dt > 0.0001 && dt < 0.25) { 
-                    double dist = (T_world_body.translation() - last_valid_pose.translation()).norm();
-                    double angle_deg = Eigen::AngleAxisd(last_valid_pose.linear().inverse() * T_world_body.linear()).angle() * 57.2958;
-                    
-                    double v = dist / dt; 
-                    double w = angle_deg / dt;
-
-                    // 阈值：v > 1.0 m/s, w > 60 deg/s
-                    if (v > 1.0 || w > 60.0) { 
-                        is_bad_pose = true; 
-                        std::cout << "\n\033[1;31m[X] CUT! v=" << std::fixed << std::setprecision(2) << v 
-                                  << " w=" << w << " dt=" << dt << " dist=" << dist << "\033[0m" << std::endl;
-                    }
-                }
-            }
-
-            // --- 处理熔断 ---
-            if (is_bad_pose) {
-                if (!submap_cloud_->IsEmpty()) {
-                    // [UPDATED] 传入当前 anchor
-                    saveSubmap(submap_cloud_, submapTimes, frameCount, currLImg.reader().getHeader(), T_w_anchor);
-                    submap_cloud_->Clear();
-                    submapCount = 0;
-                    submapTimes.clear();
-                }
-                has_anchor = false; // [UPDATED] 熔断后重置 Anchor
-                last_valid_pose = T_world_body;
-                last_valid_time = query_time;
-                continue; 
-            }
-            
-            last_valid_pose = T_world_body;
-            last_valid_time = query_time;
-            last_keyframe_pose = T_world_body;
-
-            if (frameCount % 10 == 0) std::cout << "." << std::flush;
-
-            // ----------------- 核心修复区：相对位姿累积 -----------------
-            
-            // 1. 如果是新的一组 Submap，设定当前帧 Pose 为 Anchor
-            if (!has_anchor) {
-                T_w_anchor = T_world_body;
-                has_anchor = true;
-            }
-
-            auto frameCloud = generateCloudCam(currLDisp, currLImg);
-            
-            if (frameCloud && !frameCloud->IsEmpty()) {
-                Eigen::Isometry3d T_body_cam = eCALSe3toEigen(currLImg.reader().getExtrinsic().getBodyFrame());
-                
-                // 2. 计算相对位姿：当前 Body 在 Anchor 坐标系下的位置
-                // T_anchor_curr = T_w_anchor^-1 * T_world_body
-                Eigen::Isometry3d T_anchor_curr = T_w_anchor.inverse() * T_world_body;
-
-                // 3. 组合变换： Cam -> Body -> Anchor
-                // (注意：保留你原本的 .inverse()，假设 Cam->Body 是 inverse)
-                Eigen::Isometry3d T_cam_to_body = T_body_cam.inverse(); 
-                Eigen::Isometry3d T_final = T_anchor_curr * T_cam_to_body;
-
-                // 4. 变换点云到 Anchor 坐标系并累积
-                frameCloud->Transform(T_final.matrix()); 
-                *submap_cloud_ += *frameCloud;
-                
-                submapCount++;
-                submapTimes.push_back(query_time);
-            }
-            frameCount++;
-
-            // ----------------- Submap 满额保存 -----------------
-            if (submapCount >= genParams.accumulateInterval) {
-                if (!submap_cloud_->IsEmpty()) {
-                    // [UPDATED] 传入当前 anchor，让 saveSubmap 把它放回世界
-                    saveSubmap(submap_cloud_, submapTimes, frameCount, currLImg.reader().getHeader(), T_w_anchor);
-                }
-                submap_cloud_->Clear();
-                submapCount = 0;
-                submapTimes.clear();
-                has_anchor = false; // [UPDATED] 保存完重置，准备下一组
-            }
+        if (optimized_poses_.empty()) {
+            std::cerr << "\033[1;31m[ERROR] Loaded 0 poses! Check file format.\033[0m" << std::endl;
+        } else {
+            std::cout << "[INFO] Loaded " << count << " poses." << std::endl;
+            if (count > 0)
+                std::cout << "[INFO] Pose Time Range: " << std::fixed << optimized_poses_.begin()->first 
+                          << " -> " << optimized_poses_.rbegin()->first << std::endl;
         }
     }
 
-private:
-    // 成员变量
-    std::vector<double> stat_time_errors;
-    std::vector<double> stat_trans_deltas;
-    std::vector<double> stat_rot_deltas;
-    
-    vkc::PointCloudParams pcParams;
-    std::string pointCloudDirPath;
-    bool store_clouds;
-    PointCloudGeneratorParams genParams;
-    std::shared_ptr<PointCloudAccumulator> accumulator;
-    double manualOffset;
-    std::shared_ptr<ImageQueue> leftImgQ;
-    std::shared_ptr<DisparityQueue> leftDispQ;
-    std::map<double, Eigen::Isometry3d> optimized_poses_;
-    std::shared_ptr<open3d::geometry::PointCloud> submap_cloud_;
-    Eigen::Isometry3d last_keyframe_pose = Eigen::Isometry3d::Identity();
+    bool getOptimizedPose(double timestamp, Eigen::Isometry3d& out_pose) {
+        if (optimized_poses_.empty()) return false;
 
-    // 成员函数实现
-   void saveSubmap(std::shared_ptr<open3d::geometry::PointCloud>& cloud, 
-                    const std::vector<double>& times, int frameCount, 
-                    vkc::Header::Reader header,
-                    const Eigen::Isometry3d& anchor_pose) // <--- 新增参数：锚点位姿
+        auto it = optimized_poses_.lower_bound(timestamp);
+
+        if (it == optimized_poses_.begin()) {
+            out_pose = it->second;
+            return true; // Always return true for first pose match
+        }
+
+        if (it == optimized_poses_.end()) {
+            out_pose = std::prev(it)->second;
+            return true; // Always return true for last pose match
+        }
+
+        auto it_prev = std::prev(it);
+        double t1 = it_prev->first;
+        double t2 = it->first;
+        
+        // Nearest Neighbor fallback if gap > 2s
+        if (std::abs(t2 - t1) > 2.0) {
+            out_pose = (std::abs(timestamp - t1) < std::abs(timestamp - t2)) ? it_prev->second : it->second;
+            return true;
+        }
+
+        double alpha = (timestamp - t1) / (t2 - t1);
+        Eigen::Vector3d p1 = it_prev->second.translation();
+        Eigen::Vector3d p2 = it->second.translation();
+        Eigen::Quaterniond q1(it_prev->second.rotation());
+        Eigen::Quaterniond q2(it->second.rotation());
+
+        out_pose = Eigen::Isometry3d::Identity();
+        out_pose.translation() = p1 * (1.0 - alpha) + p2 * alpha;
+        out_pose.linear() = q1.slerp(alpha, q2).toRotationMatrix();
+        return true;
+    }
+
+    // ==========================================
+    // [修复版] 预处理函数：真正应用去噪算法
+    // ==========================================
+    std::shared_ptr<open3d::geometry::PointCloud> preprocessPointCloud(
+        std::shared_ptr<open3d::geometry::PointCloud> cloud, PointCloudGeneratorParams genParams)
     {
-        if (cloud->IsEmpty()) return;
+        // 1. 预体素降采样
+        if (genParams.preVoxelDownsample) {
+            cloud = cloud->VoxelDownSample(genParams.preVoxelSize);
+        }
 
-        // 1. 先在局部(Anchor)坐标系下做滤波，保留细节
-        if (genParams.preVoxelDownsample) cloud = cloud->VoxelDownSample(genParams.preVoxelSize);
+        // 2. [修复] 统计离群点去除 (SOR) - 去除飘在空中的稀疏噪点
         if (genParams.remove_statistical_outlier) {
             auto res = cloud->RemoveStatisticalOutliers(genParams.sorNeighbors, genParams.sorStddev);
             cloud = std::get<0>(res);
         }
+
+        // 3. [修复] 半径离群点去除 (ROR) - 去除物体边缘的毛刺
         if (genParams.radiusOutlierRemoval) {
             auto res = cloud->RemoveRadiusOutliers(genParams.rorPoints, genParams.rorRadius);
             cloud = std::get<0>(res);
         }
 
-        // 2. 把整坨已经对齐好的点云，从 Anchor 变回 World
-        cloud->Transform(anchor_pose.matrix()); 
-
-        // 3. 保存 (用第一帧或中间帧的时间戳命名都可以，这里沿用中间帧逻辑仅用于命名)
-        double mid_t = times.empty() ? 0 : times[times.size()/2]; 
-        std::string path = pointCloudDirPath + "/" + std::to_string((uint64_t)(mid_t*1e9)) + "_submap_" + std::to_string(frameCount) + ".pcd";
-        
-        if (store_clouds) open3d::io::WritePointCloud(path, *cloud);
-        if (accumulator) accumulator->process(cloud, header);
-        
-        // std::cout << "[Submap] Saved with Anchor logic. Pts:" << cloud->points_.size() << std::endl;
-    }
-    void printDiagnostics(int frameCount) {
-        if (stat_trans_deltas.empty()) return;
-        double mean_t = std::accumulate(stat_time_errors.begin(), stat_time_errors.end(), 0.0) / (stat_time_errors.empty() ? 1 : stat_time_errors.size());
-        
-        std::vector<double> st = stat_trans_deltas; std::sort(st.begin(), st.end());
-        std::vector<double> sr = stat_rot_deltas; std::sort(sr.begin(), sr.end());
-        double p99_trans = st[(int)(st.size() * 0.99)];
-        double p99_rot = sr[(int)(sr.size() * 0.99)];
-
-        std::cout << std::fixed << std::setprecision(6);
-        std::cout << "\n=== [DIAG " << frameCount << "] Lag Mean: " << mean_t << "ms | Jitter P99: " 
-                  << p99_trans << "mm / " << p99_rot << "deg ===" << std::endl;
-        
-        stat_time_errors.clear(); stat_trans_deltas.clear(); stat_rot_deltas.clear();
+        return cloud;
     }
 
-    template <typename T>
-    std::optional<vkc::Shared<T>> findAndConsumeNearest(std::deque<vkc::Shared<T>>& buf, uint64_t target_ns, int64_t tol_ns) {
-        std::optional<vkc::Shared<T>> best = std::nullopt;
-        int64_t min_diff = tol_ns + 1;
-        auto it = buf.begin(); auto it_best = buf.end();
-        while (it != buf.end()) {
-            uint64_t item_ts = it->reader().getHeader().getStampMonotonic();
-            int64_t diff = (int64_t)item_ts - (int64_t)target_ns;
-            if (diff < -tol_ns) { it++; continue; }
-            if (diff > tol_ns) break;
-            int64_t abs_diff = std::abs(diff);
-            if (abs_diff < min_diff) { min_diff = abs_diff; best = *it; it_best = it; }
-            it++;
-        }
-        if (best && it_best != buf.end()) buf.erase(buf.begin(), std::next(it_best)); 
-        else {
-            while(!buf.empty()) {
-                uint64_t ts = buf.front().reader().getHeader().getStampMonotonic();
-                if ((int64_t)target_ns - (int64_t)ts > 100000000) buf.pop_front();
-                else break;
+private:
+    void pushToBatch(uint64_t stamp, CloudOdomData& data) {
+        auto it = this->batch->syncMap->find(stamp);
+        if (it != this->batch->syncMap->end()) {
+            if (it->second.data.find(this->direction) == it->second.data.end()) {
+                it->second.data.emplace(this->direction, data);
+                if (this->batch->batch_size == it->second.data.size()) {
+                    if (this->batch->processUnit->size() < this->batch->processUnit->capacity()) {
+                        this->batch->processUnit->push(it->second);
+                        erase_before(this->batch->syncMap, stamp);
+                    }
+                }
             }
-        }
-        return best;
-    }
-
-    bool getOptimizedPose(double t, Eigen::Isometry3d& out) {
-        if (optimized_poses_.empty()) return false;
-        auto it = optimized_poses_.lower_bound(t);
-        if (it == optimized_poses_.begin() || it == optimized_poses_.end()) return false;
-        auto prev = std::prev(it);
-        double dist_to_nearest = std::min(std::abs(t - prev->first), std::abs(t - it->first));
-        stat_time_errors.push_back(dist_to_nearest * 1000.0);
-        
-        if (std::abs(it->first - prev->first) > 2.0) return false; 
-        double alpha = (t - prev->first)/(it->first - prev->first);
-        out.translation() = prev->second.translation() * (1-alpha) + it->second.translation() * alpha;
-        out.linear() = Eigen::Quaterniond(prev->second.linear()).slerp(alpha, Eigen::Quaterniond(it->second.linear())).toRotationMatrix();
-        return true;
-    }
-
-    std::shared_ptr<open3d::geometry::PointCloud> generateCloudCam(vkc::Shared<vkc::Disparity> disp, vkc::Shared<vkc::Image> img) {
-        auto iR = img.reader(); cv::Mat bgr_mat; 
-        try {
-            cv::Mat temp;
-            if (iR.getEncoding() == vkc::Image::Encoding::JPEG) {
-                cv::Mat raw(1, iR.getData().size(), CV_8UC1, (void*)iR.getData().begin());
-                temp = cv::imdecode(raw, cv::IMREAD_COLOR);
-            } else if (iR.getEncoding() == vkc::Image::Encoding::MONO8) {
-                cv::Mat mono(iR.getHeight(), iR.getWidth(), CV_8UC1, const_cast<unsigned char *>(iR.getData().asBytes().begin()));
-                cv::cvtColor(mono, temp, cv::COLOR_GRAY2BGR);
+        } else {
+            BatchStereoOdomData batchUnit;
+            batchUnit.data.emplace(this->direction, data);
+            if (this->batch->batch_size == 1) {
+                if (this->batch->processUnit->size() < this->batch->processUnit->capacity())
+                    this->batch->processUnit->push(batchUnit);
             } else {
-                size_t expected = iR.getWidth() * iR.getHeight() * 3;
-                if (iR.getData().size() >= expected) temp = cv::Mat(iR.getHeight(), iR.getWidth(), CV_8UC3, const_cast<unsigned char *>(iR.getData().asBytes().begin()));
+                this->batch->syncMap->emplace(stamp, batchUnit);
             }
-            if (!temp.empty()) bgr_mat = temp;
-        } catch (...) { return std::make_shared<open3d::geometry::PointCloud>(); }
-
-        auto vkCloud = vkc::convertToPointCloud(disp, bgr_mat.data, pcParams);
-        auto out = std::make_shared<open3d::geometry::PointCloud>();
-        auto ptsData = vkCloud.reader().getPoints().asBytes();
-        int stride = (int)vkCloud.reader().getPointStride();
-        if (stride <= 0 || ptsData.size() == 0) return out;
-
-        for(size_t i = 0; i < ptsData.size() / stride; ++i) {
-            const uint8_t* p = ptsData.begin() + i * stride;
-            float x, y, z; std::memcpy(&x, p + 0, 4); std::memcpy(&y, p + 4, 4); std::memcpy(&z, p + 8, 4);
-            if (!std::isfinite(x) || x*x+y*y+z*z < 0.1 || x*x+y*y+z*z > pcParams.maxDepth * pcParams.maxDepth) continue;
-            out->points_.push_back({(double)x, (double)y, (double)z});
-            out->colors_.push_back({p[12]/255.0, p[13]/255.0, p[14]/255.0});
         }
-        return out;
     }
+
+    void generatePointCloud(std::shared_ptr<open3d::geometry::PointCloud> cloud,
+                            vkc::Shared<vkc::Disparity> disparity, vkc::Shared<vkc::Image> image)
+    {
+        auto imageReader = image.reader();
+        long imageSize = imageReader.getData().size();
+        uint32_t imageHeight = imageReader.getHeight();
+        uint32_t imageWidth = imageReader.getWidth();
+        cv::Mat imageMat;
+
+        if (imageReader.getEncoding() == vkc::Image::Encoding::JPEG) {
+             cv::Mat mat_jpeg(1, imageSize, CV_8UC1, const_cast<unsigned char *>(imageReader.getData().asBytes().begin()));
+             imageMat = cv::imdecode(mat_jpeg, cv::IMREAD_COLOR);
+        } else if (imageReader.getEncoding() == vkc::Image::Encoding::MONO8) {
+            imageMat = cv::Mat(imageHeight, imageWidth, CV_8UC1, const_cast<unsigned char *>(imageReader.getData().asBytes().begin()));
+            cv::cvtColor(imageMat, imageMat, cv::COLOR_GRAY2RGB);
+        } else {
+            imageMat = cv::Mat(imageHeight, imageWidth, CV_8UC3, const_cast<unsigned char *>(imageReader.getData().asBytes().begin()));
+        }
+        
+        vkc::Shared<vkc::PointCloud> pointCloud = vkc::convertToPointCloud(disparity, imageMat.data, pcParams);
+        generatePointCloud(cloud, pointCloud, true);
+    }
+
+    void generatePointCloud(std::shared_ptr<open3d::geometry::PointCloud> cloud,
+                            vkc::Shared<vkc::PointCloud> & pointCloud,
+                            bool convertToWorld = true)
+    {
+        unsigned char *pcData = const_cast<unsigned char *>(pointCloud.reader().getPoints().asBytes().begin());
+        int pointBytes = static_cast<int>(pointCloud.reader().getPointStride());
+        int pointsCount = pointCloud.reader().getPoints().asBytes().size() / pointBytes;
+        
+        int x_off = 0, y_off = 4, z_off = 8, r_off = 12, g_off = 13, b_off = 14; 
+
+        for (int pt = 0; pt < pointsCount; pt++)
+        {
+            float pt_x = *reinterpret_cast<float *>(pcData + x_off);
+            float pt_y = *reinterpret_cast<float *>(pcData + y_off);
+            float pt_z = *reinterpret_cast<float *>(pcData + z_off);
+            uint8_t r = *(pcData + r_off);
+            uint8_t g = *(pcData + g_off);
+            uint8_t b = *(pcData + b_off);
+
+            Eigen::Vector3d world_pt_body = {pt_x, pt_y, pt_z};
+            if (convertToWorld) {
+                Eigen::Vector3d point_vk_raw(pt_x, pt_y, pt_z);
+                Eigen::Vector3d pt_in_body = this->body_T_camera * point_vk_raw;
+                world_pt_body = this->latestBody_T_firstBody * pt_in_body; 
+            }
+            cloud->points_.push_back(world_pt_body);
+            
+            if (this->z_color_period > 0) {
+                 int z_color = std::fmod(world_pt_body.z(), static_cast<float>(this->z_color_period)) / this->z_color_period * 255;
+                 cloud->colors_.push_back({z_color/255.0, 0.0, (255-z_color)/255.0});
+            } else {
+                 cloud->colors_.push_back({r/255.0, g/255.0, b/255.0});
+            }
+            pcData += pointBytes;
+        }
+    }
+
+    void writePointCloud(std::shared_ptr<open3d::geometry::PointCloud> cloud, int frameCount, uint64_t timestamp_ns)
+    {
+        std::string filePath = this->pointCloudDirPath + "/" + std::to_string(timestamp_ns) + "_" + this->direction + "_" + std::to_string(frameCount) + ".pcd";
+        open3d::io::WritePointCloud(filePath, *cloud);
+    }
+    
+    void writeDisparity(vkc::Shared<vkc::Disparity> disparity, int frameCount)
+    {
+        auto disparityReader = disparity.reader();
+        auto disparityEncoding = disparityReader.getEncoding();
+        if (disparityEncoding != vkc::Disparity::Encoding::DISPARITY8 &&
+            disparityEncoding != vkc::Disparity::Encoding::DISPARITY16) return;
+        
+        auto cv_encoding = disparityEncoding == vkc::Disparity::Encoding::DISPARITY8 ? CV_8UC1 : CV_16UC1;
+        cv::Mat disparityMat = cv::Mat(
+            disparityReader.getHeight(), disparityReader.getWidth(),
+            cv_encoding, const_cast<unsigned char*>(disparityReader.getData().asBytes().begin()));
+            
+        double min, max;
+        cv::minMaxLoc(disparityMat, &min, &max);
+        cv::normalize(disparityMat, disparityMat, 0, 255, cv::NORM_MINMAX, CV_8UC1);
+        
+        std::string disparityPath = this->pointCloudDirPath + "/" + this->config_hash + "_disparity_" + this->direction + "_" + std::to_string(frameCount) + "_" + std::to_string(max) + ".png";
+        cv::imwrite(disparityPath, disparityMat);
+    }
+
+    void writeImage(vkc::Shared<vkc::Image> image, int frameCount)
+    {
+        auto imageReader = image.reader();
+        long imageSize = imageReader.getData().size();
+        uint32_t height = imageReader.getHeight();
+        uint32_t width = imageReader.getWidth();
+        auto encoding = imageReader.getEncoding();
+        cv::Mat rgbMat;
+
+        switch (encoding) {
+        case vkc::Image::Encoding::MONO8:
+            rgbMat = cv::Mat(height, width, CV_8UC1, const_cast<unsigned char *>(imageReader.getData().asBytes().begin()));
+            cv::cvtColor(rgbMat, rgbMat, cv::COLOR_GRAY2RGB);
+            break;
+        case vkc::Image::Encoding::YUV420:
+            rgbMat = cv::Mat(height * 3 / 2, width, CV_8UC1, const_cast<unsigned char *>(imageReader.getData().asBytes().begin()));
+            cv::cvtColor(rgbMat, rgbMat, cv::COLOR_YUV2BGR_IYUV);
+            break;
+        case vkc::Image::Encoding::BGR8:
+            rgbMat = cv::Mat(height, width, CV_8UC3, const_cast<unsigned char *>(imageReader.getData().asBytes().begin()));
+            cv::cvtColor(rgbMat, rgbMat, cv::COLOR_BGR2RGB);
+            break;
+        case vkc::Image::Encoding::JPEG:
+            {
+                cv::Mat mat_jpeg(1, imageSize, CV_8UC1, const_cast<unsigned char *>(imageReader.getData().asBytes().begin()));
+                rgbMat = cv::imdecode(mat_jpeg, cv::IMREAD_COLOR);
+                cv::cvtColor(rgbMat, rgbMat, cv::COLOR_BGR2RGB);
+            }
+            break;
+        }
+        std::string imagePath = this->pointCloudDirPath + "/" + this->config_hash + "_image_" + this->direction + "_" + std::to_string(frameCount) + ".png";
+        cv::imwrite(imagePath, rgbMat);
+    }
+
+    void writeDisparityJson(vkc::Shared<vkc::Disparity> disparity, int frameCount)
+    {
+        std::string disparityCalibPath = this->pointCloudDirPath + "/" + this->config_hash + "_disparity_calib_" + this->direction + ".json";
+        std::ofstream disparityCalibFile(disparityCalibPath);
+        auto disparityReader = disparity.reader();
+        disparityCalibFile << "{\n";
+        disparityCalibFile << "  \"fx\": " << disparityReader.getFx() << ",\n";
+        disparityCalibFile << "  \"fy\": " << disparityReader.getFy() << ",\n";
+        disparityCalibFile << "  \"cx\": " << disparityReader.getCx() << ",\n";
+        disparityCalibFile << "  \"cy\": " << disparityReader.getCy() << ",\n";
+        disparityCalibFile << "  \"baseline\": " << disparityReader.getBaseline() << ",\n";
+        disparityCalibFile << "  \"decimationFactor\": " << int(disparityReader.getDecimationFactor()) << "\n";
+        disparityCalibFile << "}\n";
+        disparityCalibFile.close();
+    }
+
+    std::string direction;
+    std::shared_ptr<SyncMap> syncMap;
+    std::shared_ptr<ProcessUnit> processUnit;
+    std::shared_ptr<ProcessCloudUnit> processCloudUnit;
+
+    Eigen::Affine3d body_T_camera;
+    Eigen::Affine3d latestBody_T_firstBody;
+
+    int frameCount = 0;
+    std::string pointCloudDirPath, config_hash;
+    vkc::PointCloudParams pcParams;
+    PointCloudGeneratorParams genParams;
+    bool store_clouds, store_disparity, store_images;
+    
+    std::shared_ptr<PointCloudAccumulator> accumulator;
+    std::shared_ptr<Batch> batch;
+    std::shared_ptr<Timer> timer;
+    int z_color_period;
+
+    std::map<double, Eigen::Isometry3d> optimized_poses_;
+    double first_pose_time_ = -1.0;
+    
+    // [新增] 最小移动距离相关变量
+    Eigen::Vector3d last_saved_position_ = Eigen::Vector3d(99999.0, 99999.0, 99999.0);
+    const double min_motion_threshold_ = 0.05; // 5cm
+    double manualOffset;
 };
 
-// ===================== Part 4: Receivers =====================
-template <typename T, typename Q>
-class SimpleReceiver : public vkc::Receiver<T> {
+// ===================== Part 5: Receivers =====================
+
+class DisparityReceiver : public vkc::Receiver<vkc::Disparity>
+{
 public:
-    SimpleReceiver(std::shared_ptr<Q> q, std::string topic_name) : queue(q), name(topic_name) {}
-    vkc::ReceiverStatus handle(const vkc::Message<vkc::Shared<T>> &msg) override {
-        if(queue) queue->push(msg.payload);
+    DisparityReceiver(std::shared_ptr<SyncMap> syncMap, std::shared_ptr<ProcessUnit> processUnit)
+        : syncMap(syncMap), processUnit(processUnit) {}
+
+    vkc::ReceiverStatus handle(const vkc::Message<vkc::Shared<vkc::Disparity>> &message) override
+    {
+        vkc::Shared<vkc::Disparity> disparity = message.payload;
+        auto disparityReader = disparity.reader();
+        auto disparityStamp = disparityReader.getHeader().getStampMonotonic() + disparityReader.getHeader().getClockOffset();
+
+        auto it = this->syncMap->find(disparityStamp);
+        if (it != this->syncMap->end()) {
+            it->second.disparity = disparity;
+            if (it->second.image != nullptr && it->second.odom != nullptr) {
+                this->processUnit->push(it->second);
+                erase_before(this->syncMap, disparityStamp);
+            }
+        } else {
+            StereoOdomData stereoOdom;
+            stereoOdom.disparity = disparity;
+            this->syncMap->emplace(disparityStamp, stereoOdom);
+        }
         return vkc::ReceiverStatus::Open;
     }
+
 private:
-    std::shared_ptr<Q> queue;
-    std::string name;
+    std::shared_ptr<SyncMap> syncMap;
+    std::shared_ptr<ProcessUnit> processUnit;
 };
 
-// ===================== Part 5: Main =====================
-int main(int argc, char *argv[]) {
+class PointCloudReceiver : public vkc::Receiver<vkc::PointCloud>
+{
+public:
+    PointCloudReceiver(std::shared_ptr<PointCloudGenerator> generator, std::shared_ptr<ProcessCloudUnit> processCloudUnit)
+        : generator(generator), processCloudUnit(processCloudUnit) {}
+
+    vkc::ReceiverStatus handle(const vkc::Message<vkc::Shared<vkc::PointCloud>> &message) override
+    {
+        this->processCloudUnit->push(message.payload);
+        return vkc::ReceiverStatus::Open;
+    }
+
+private:
+    std::shared_ptr<PointCloudGenerator> generator;
+    std::shared_ptr<ProcessCloudUnit> processCloudUnit;
+};
+
+class ImageReceiver : public vkc::Receiver<vkc::Image>
+{
+public:
+    ImageReceiver(std::shared_ptr<SyncMap> syncMap, std::shared_ptr<ProcessUnit> processUnit)
+        : syncMap(syncMap), processUnit(processUnit) {}
+
+    vkc::ReceiverStatus handle(const vkc::Message<vkc::Shared<vkc::Image>> &message) override
+    {
+        vkc::Shared<vkc::Image> image = message.payload;
+        auto imageReader = image.reader();
+        auto imageStamp = imageReader.getHeader().getStampMonotonic() + imageReader.getHeader().getClockOffset();
+
+        auto it = this->syncMap->find(imageStamp);
+        if (it != this->syncMap->end()) {
+            it->second.image = image;
+            if (it->second.disparity != nullptr && it->second.odom != nullptr) {
+                this->processUnit->push(it->second);
+                erase_before(this->syncMap, imageStamp);
+            }
+        } else {
+            StereoOdomData stereoOdom;
+            stereoOdom.image = image;
+            this->syncMap->emplace(imageStamp, stereoOdom);
+        }
+        return vkc::ReceiverStatus::Open;
+    }
+
+private:
+    std::shared_ptr<SyncMap> syncMap;
+    std::shared_ptr<ProcessUnit> processUnit;
+};
+
+class OdomReceiver : public vkc::Receiver<vkc::Odometry3d>
+{
+public:
+    OdomReceiver(std::shared_ptr<SyncMap> syncMap, std::shared_ptr<ProcessUnit> processUnit)
+        : syncMap(syncMap), processUnit(processUnit) {}
+
+    vkc::ReceiverStatus handle(const vkc::Message<vkc::Shared<vkc::Odometry3d>> &message) override
+    {
+        vkc::Shared<vkc::Odometry3d> odom = message.payload;
+        auto odomReader = odom.reader();
+        auto odomStamp = odomReader.getHeader().getStampMonotonic() + odomReader.getHeader().getClockOffset();
+
+        auto it = this->syncMap->find(odomStamp);
+        if (it != this->syncMap->end()) {
+            it->second.odom = odom;
+            if (it->second.disparity != nullptr && it->second.image != nullptr) {
+                this->processUnit->push(it->second);
+                erase_before(this->syncMap, odomStamp);
+            }
+        } else {
+            StereoOdomData stereoOdom;
+            stereoOdom.odom = odom;
+            this->syncMap->emplace(odomStamp, stereoOdom);
+        }
+        return vkc::ReceiverStatus::Open;
+    }
+
+private:
+    std::shared_ptr<SyncMap> syncMap;
+    std::shared_ptr<ProcessUnit> processUnit;
+};
+
+// ===================== Part 6: Main Function =====================
+
+int main(int argc, char *argv[])
+{
     ProgramArgs args;
     PointCloudGeneratorParams genParams;
+
     CLI::App app;
-    app.add_option("input", args.inputFile, "MCAP file")->capture_default_str();
-    app.add_option("-o,--output", args.outputDir, "Output dir")->required();
-    app.add_option("-c,--config", args.config_file, "Config")->required();
-    app.add_option("--pose-file", args.poseFile, "Poses")->required();
-    app.add_option("--manual-offset", args.manualOffset, "Offset");
-    app.add_flag("--store-clouds", args.store_clouds);
-    app.add_flag("--publish_clouds", args.publish_clouds);
-    app.add_option("--output_topic", args.output_topic);
-    app.add_option("-v,--device-version", args.deviceVersion);
-    
-    app.add_flag("--store-disparity", args.store_disparity);
-    app.add_flag("--store-images", args.store_images);
-    app.add_flag("--store-cumulative", args.store_cumulative);
-    app.add_option("--input_cloud_topic", args.input_cloud_topic);
-    app.add_option("--z-color-period", args.z_color_period);
-    app.add_option("--disparity_suffix", args.disparity_suffix);
-    app.add_option("-r,--playback-rate", args.playbackRate);
+    app.add_option("input", args.inputFile, "Input recording file")->capture_default_str();
+    app.add_option("-s,--start-time", args.startTime, "Specified start time");
+    app.add_option("-e,--end-time", args.endTime, "Specified end time");
+    app.add_option("-v,--device-version", args.deviceVersion, "Device name");
+    app.add_option("-o,--output", args.outputDir, "Output directory");
+    app.add_flag("--store-disparity", args.store_disparity, "Store disparity");
+    app.add_flag("--store-images", args.store_images, "Store images");
+    app.add_flag("--store-clouds", args.store_clouds, "Store point clouds");
+    app.add_flag("--store-cumulative", args.store_cumulative, "Store cumulative");
+    app.add_flag("--publish_clouds", args.publish_clouds, "Publish clouds");
+    app.add_option("--input_cloud_topic", args.input_cloud_topic, "Input topic");
+    app.add_option("--output_topic", args.output_topic, "Output topic");
+    app.add_option("--z-color-period", args.z_color_period, "Z color period");
+    app.add_option("--disparity_suffix", args.disparity_suffix, "Disparity suffix");
+    app.add_option("-r,--playback-rate", args.playbackRate, "Playback rate");
+    app.add_option("-c,--config", args.config_file, "Config file")->required();
+    app.add_option("--pose-file", args.poseFile, "Path to poses.txt for global registration");
+    app.add_option("--manual-offset", args.manualOffset, "Manual time offset (seconds) added to MCAP timestamp"); // [新增]
 
     CLI11_PARSE(app, argc, argv);
 
     if (args.config_file != "") {
         std::ifstream ifs(args.config_file);
-        if(ifs.is_open()) {
+        if (ifs.is_open()) {
             cereal::JSONInputArchive archive(ifs);
             archive(cereal::make_nvp("point_cloud_generator", genParams));
         }
     }
 
+    std::hash<PointCloudGeneratorParams> hasher;
+    std::string hash = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+    std::string full_hash = std::to_string(hasher(genParams)).substr(0, 10) + "_" + hash;
+    
     std::shared_ptr<vkc::DataSource> source;
     auto visualkit = vkc::VisualKit::create(std::nullopt);
+
     if (args.inputFile != "") {
-        mcap::ReadMessageOptions opts;
-        source = std::shared_ptr<vkc::DataSource>(vkc::McapSource::create(args.inputFile, opts, args.playbackRate));
+        mcap::McapReader bagReader;
+        uint64_t initialLogTime = 0;
+        (void)bagReader.open(args.inputFile);
+        for (auto &message : bagReader.readMessages(loggingProblem)) {
+            initialLogTime = message.message.logTime;
+            break;
+        }
+
+        mcap::ReadMessageOptions options;
+        options.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+        if (args.startTime.has_value()) options.startTime = initialLogTime + static_cast<uint64_t>(args.startTime.value() * 1e9);
+        if (args.endTime.has_value()) options.endTime = initialLogTime + static_cast<uint64_t>(args.endTime.value() * 1e9);
+
+        std::shared_ptr<vkc::McapSource> mcap_shared_ptr = vkc::McapSource::create(args.inputFile, options, args.playbackRate);
+        source = std::static_pointer_cast<vkc::DataSource>(mcap_shared_ptr);
     }
+    
     vkc::DataSource* activeSource = source ? source.get() : &visualkit->source();
 
-    std::shared_ptr<PointCloudAccumulator> acc = nullptr;
-    if (args.publish_clouds) {
-        auto rx = visualkit->sink().obtain(args.output_topic, vkc::Type<vkc::PointCloud>());
-        acc = std::make_shared<PointCloudAccumulator>(args.outputDir, true, args.output_topic, std::move(rx));
+    std::vector<std::pair<std::string, std::string>> imageAndDisparityTopics;
+    imageAndDisparityTopics.push_back({"S0/stereo1_l", "S0/stereo1_l/" + args.disparity_suffix});
+    imageAndDisparityTopics.push_back({"S0/stereo2_r", "S0/stereo2_r/" + args.disparity_suffix});
+    imageAndDisparityTopics.push_back({"S1/stereo1_l", "S1/stereo1_l/" + args.disparity_suffix});
+    imageAndDisparityTopics.push_back({"S1/stereo2_r", "S1/stereo2_r/" + args.disparity_suffix});
+    std::string S0OdomTopic = "S0/vio_odom";
+    std::string S1OdomTopic = "S1/vio_odom";
+
+    vkc::PointCloudParams pcParams;
+    pcParams.disparityOffset = genParams.disparityOffset;
+    pcParams.maxDepth = genParams.maxDepth;
+
+    std::unordered_map<std::string, std::shared_ptr<Batch>> batches;
+    std::map<std::string, std::shared_ptr<Timer>> accumulator_timers;
+    std::map<std::string, std::shared_ptr<PointCloudAccumulator>> accumulators;
+
+    if (args.input_cloud_topic != "") {
+        auto receiver = visualkit->sink().obtain(args.output_topic, vkc::Type<vkc::PointCloud>());
+        auto acc = std::make_shared<PointCloudAccumulator>(genParams, args.publish_clouds, args.store_cumulative, args.outputDir, hash, std::move(receiver), args.output_topic, 0);
+        acc->getBatch()->batch_size = 1;
+        batches[args.input_cloud_topic] = acc->getBatch();
+        accumulators[args.input_cloud_topic] = acc;
+        accumulator_timers[args.input_cloud_topic] = acc->getTimer();
+    } else {
+        for (auto& topicPair : imageAndDisparityTopics) {
+             std::string mainTopic = topicPair.first;
+             if (batches.find(mainTopic) == batches.end()) {
+                 auto receiver = visualkit->sink().obtain(args.output_topic, vkc::Type<vkc::PointCloud>());
+                 auto acc = std::make_shared<PointCloudAccumulator>(genParams, args.publish_clouds, args.store_cumulative, args.outputDir, hash, std::move(receiver), args.output_topic, 0);
+                 acc->getBatch()->batch_size = 1; 
+                 batches[mainTopic] = acc->getBatch();
+                 accumulators[mainTopic] = acc;
+                 accumulator_timers[mainTopic] = acc->getTimer();
+             }
+        }
     }
 
-    vkc::PointCloudParams pcParams; 
-    pcParams.maxDepth = genParams.maxDepth; pcParams.disparityOffset = genParams.disparityOffset;
-    
-    auto generator = std::make_shared<PointCloudGenerator>(
-        pcParams, args.outputDir, args.store_clouds, genParams, acc, args.manualOffset
-    );
-    if (!args.poseFile.empty()) generator->loadOptimizedPoses(args.poseFile);
+    std::map<std::string, std::shared_ptr<Timer>> generator_timers;
 
-    std::cout << "Installing receivers..." << std::endl;
-    
-    std::string topic_img = "S1/stereo1_l";
-    std::string topic_disp = "S1/stereo1_l/disparity";
-    std::cout << "[Config] Listening to Image: " << topic_img << std::endl;
-    std::cout << "[Config] Listening to Disparity: " << topic_disp << std::endl;
+    if (args.input_cloud_topic != "") {
+        std::string direction = "cloud";
+        generator_timers[direction] = std::make_shared<Timer>();
+        auto generator = std::make_shared<PointCloudGenerator>(
+            direction, pcParams, args.outputDir, hash, args.store_clouds, args.store_disparity, args.store_images,
+            genParams, generator_timers[direction], batches[args.input_cloud_topic], accumulators[args.input_cloud_topic], args.z_color_period, args.manualOffset);
+        
+        if (!args.poseFile.empty()) {
+            generator->loadOptimizedPoses(args.poseFile);
+        }
 
-    activeSource->install(topic_img, std::make_unique<SimpleReceiver<vkc::Image, ImageQueue>>(generator->getLeftImgQ(), "Image"));
-    activeSource->install(topic_disp, std::make_unique<SimpleReceiver<vkc::Disparity, DisparityQueue>>(generator->getLeftDispQ(), "Disparity"));
+        auto receiver = std::make_unique<PointCloudReceiver>(generator, generator->getProcessCloudUnit());
+        activeSource->install(args.input_cloud_topic, std::move(receiver));
+        
+        std::thread t([generator]() { generator->processCloudData(); });
+        t.detach();
+    } else {
+        for (const auto &topics : imageAndDisparityTopics) {
+            std::string direction = (topics.first.find("_l") != std::string::npos) ? "left" : "right";
+            std::string odomTopic = (topics.first.find("S0") != std::string::npos) ? S0OdomTopic : S1OdomTopic;
 
-    std::thread t([generator](){ generator->processStereoStream(); });
-    t.detach();
+            if ((genParams.omit_left && direction == "left") || (genParams.omit_right && direction == "right")) continue;
 
-    std::cout << "Running..." << std::endl;
+            generator_timers[direction] = std::make_shared<Timer>();
+            auto generator = std::make_shared<PointCloudGenerator>(
+                direction, pcParams, args.outputDir, hash, args.store_clouds, args.store_disparity, args.store_images,
+                genParams, generator_timers[direction], batches[topics.first], accumulators[topics.first], args.z_color_period, args.manualOffset);
+
+            if (!args.poseFile.empty()) {
+                generator->loadOptimizedPoses(args.poseFile);
+            }
+
+            activeSource->install(topics.first, std::make_unique<ImageReceiver>(generator->getSyncMap(), generator->getProcessUnit()));
+            activeSource->install(topics.second, std::make_unique<DisparityReceiver>(generator->getSyncMap(), generator->getProcessUnit()));
+            activeSource->install(odomTopic, std::make_unique<OdomReceiver>(generator->getSyncMap(), generator->getProcessUnit()));
+
+            std::thread t([generator]() { generator->processData(); });
+            t.detach();
+        }
+    }
+
+    std::cout << "Starting processing..." << std::endl;
     visualkit->sink().start();
     if (source) source->start();
+    else visualkit->source().start();
+
     vkc::waitForCtrlCSignal();
+
+    std::cout << "Stopping..." << std::endl;
+    if (source) source->stop();
+    else visualkit->source().stop();
+    visualkit->sink().stop();
+
+    if (args.store_cumulative) {
+        std::cout << "Saving cumulative point clouds..." << std::endl;
+        for (const auto &pair : accumulators) pair.second->writePointCloud();
+    }
+
     return 0;
 }
